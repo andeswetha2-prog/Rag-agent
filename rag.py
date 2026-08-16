@@ -22,7 +22,7 @@ GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 if not GOOGLE_API_KEY:
     raise ValueError(
         "GOOGLE_API_KEY not found. "
-        "Make sure your .env file contains GOOGLE_API_KEY."
+        "Make sure GOOGLE_API_KEY is set."
     )
 
 
@@ -75,7 +75,7 @@ def create_vectorstore(chunks):
 
 
 # ============================================================
-# 5. CREATE LLM + RETRIEVER
+# 5. CREATE LLM
 # ============================================================
 
 def create_rag_chain(vectorstore):
@@ -87,51 +87,23 @@ def create_rag_chain(vectorstore):
         max_tokens=500
     )
 
-    retriever = vectorstore.as_retriever(
-        search_kwargs={
-            "k": 4
-        }
-    )
-
-    return llm, retriever
+    return llm, vectorstore
 
 
 # ============================================================
-# 6. ASK QUESTION
+# 6. EXTRACT GEMINI TEXT
 # ============================================================
-def ask_question(question, llm, retriever):
 
-    # Retrieve relevant document chunks
-    documents = retriever.invoke(question)
+def extract_text(content):
 
-    # Combine retrieved content
-    context = "\n\n".join(
-        doc.page_content
-        for doc in documents
-    )
+    if isinstance(content, str):
+        return content
 
-    prompt = f"""
-You are a helpful RAG assistant.
-
-Answer the question using ONLY the provided context.
-
-Context:
-{context}
-
-Question:
-{question}
-
-Give a clear and concise answer.
-"""
-
-    response = llm.invoke(prompt)
-
-    # Gemini may return structured content
-    if isinstance(response.content, list):
+    if isinstance(content, list):
 
         text_parts = []
 
-        for item in response.content:
+        for item in content:
 
             if (
                 isinstance(item, dict)
@@ -143,5 +115,101 @@ Give a clear and concise answer.
 
         return "\n".join(text_parts)
 
-    # Normal string response
-    return str(response.content)
+    return str(content)
+
+
+# ============================================================
+# 7. ASK QUESTION
+# ============================================================
+
+def ask_question(question, llm, vectorstore):
+
+    # --------------------------------------------------------
+    # Retrieve documents WITH similarity scores
+    # --------------------------------------------------------
+
+    results = vectorstore.similarity_search_with_score(
+        question,
+        k=4
+    )
+
+    if not results:
+
+        return (
+            "I couldn't find relevant information "
+            "in the uploaded document."
+        )
+
+
+    # --------------------------------------------------------
+    # Check relevance
+    # --------------------------------------------------------
+    #
+    # FAISS returns L2 distance.
+    # LOWER distance = MORE similar.
+    #
+    # We use a conservative threshold so unrelated
+    # questions don't automatically get PDF content.
+    #
+
+    RELEVANCE_THRESHOLD = 1.2
+
+    relevant_documents = [
+        document
+        for document, score in results
+        if score <= RELEVANCE_THRESHOLD
+    ]
+
+
+    # --------------------------------------------------------
+    # No relevant document found
+    # --------------------------------------------------------
+
+    if not relevant_documents:
+
+        return (
+            "I couldn't find relevant information "
+            "in the uploaded document."
+        )
+
+
+    # --------------------------------------------------------
+    # Build context
+    # --------------------------------------------------------
+
+    context = "\n\n".join(
+        document.page_content
+        for document in relevant_documents
+    )
+
+
+    # --------------------------------------------------------
+    # Ask Gemini using ONLY retrieved context
+    # --------------------------------------------------------
+
+    prompt = f"""
+You are a document-based RAG assistant.
+
+Answer the user's question using ONLY the information
+contained in the provided document context.
+
+If the answer is not present in the context, say:
+
+"I couldn't find relevant information in the uploaded document."
+
+Do not use outside knowledge.
+Do not guess.
+Do not invent information.
+
+DOCUMENT CONTEXT:
+{context}
+
+USER QUESTION:
+{question}
+
+Give a clear and concise answer.
+"""
+
+    response = llm.invoke(prompt)
+
+    return extract_text(response.content)
